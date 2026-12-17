@@ -1,3 +1,7 @@
+## v2.14.14
+
+- Dynamische Kosten und Jahresansicht berechnen Monatsbalken aus den täglichen Netto- und Bruttokosten. Fehlende Tageswerte werden gekennzeichnet.
+
 ## v2.14.1
 
 - UX: Wartung und Wasserqualität zeigen kombiniertes pH-/ORP-Wasser-kippt-Risiko sowie Entwarnung, sobald die Werte wieder stabil sind.

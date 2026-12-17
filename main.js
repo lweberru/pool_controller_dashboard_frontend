@@ -4,7 +4,7 @@
  * - Supports `content` config: controller | calendar | waterquality | maintenance | cost | pv (default: controller)
  */
 
-const VERSION = "2.14.13";
+const VERSION = "2.14.14";
 try { console.info(`[pool_controller_dashboard_frontend] loaded v${VERSION}`); } catch (_e) {}
 
 const CARD_TYPE = "pc-pool-controller";
@@ -64,6 +64,8 @@ const I18N = {
 			cost_variant_net: "Netto (mit PV-Abzug)",
 			cost_variant_gross: "Brutto (ohne PV-Abzug)",
 			cost_missing: "Kosten-Sensoren nicht gefunden",
+			cost_gaps: "Fehlende Tageswerte in {months}. Summen enthalten nur erfasste Tage.",
+			cost_error: "Kostenverlauf konnte nicht geladen werden.",
 			now_short: "jetzt",
 			maintenance_mode_title: "Wartungsmodus aktiv",
 			maintenance_mode_text: "Automatik ist deaktiviert. Schalte Wartung aus, um Automatik wieder zu erlauben.",
@@ -284,6 +286,8 @@ const I18N = {
 			cost_variant_net: "Net (PV deducted)",
 			cost_variant_gross: "Gross (no PV credit)",
 			cost_missing: "Cost sensors not found",
+			cost_gaps: "Missing days in {months}. Totals include recorded days only.",
+			cost_error: "Could not load cost history.",
 			now_short: "now",
 			maintenance_mode_title: "Maintenance mode active",
 			maintenance_mode_text: "Automation is disabled. Turn off maintenance to resume automation.",
@@ -477,6 +481,16 @@ const I18N = {
 	}
 };
 
+// Only override the translated cost labels, preserving the existing fallback.
+I18N.es = { ...I18N.de, ui: { ...I18N.de.ui,
+	cost_gaps: "Faltan días en {months}. Los totales solo incluyen los días registrados.",
+	cost_error: "No se pudo cargar el historial de costes.",
+} };
+I18N.fr = { ...I18N.de, ui: { ...I18N.de.ui,
+	cost_gaps: "Jours manquants en {months}. Seuls les jours enregistrés sont inclus.",
+	cost_error: "Impossible de charger l’historique des coûts.",
+} };
+
 function _langFromHass(hass) { return (hass?.language || hass?.locale?.language || 'de').split('-')[0]; }
 function _t(lang, key, vars) {
 	const dict = I18N[lang] || I18N.de;
@@ -597,6 +611,70 @@ async function showHistoryPopup(triggerElement, hass, entities, hours = 24, titl
   dialog.querySelector("#close-popup").addEventListener("click", close);
 }
 
+
+// Recorder "state" is the final reading of a bucket. For reset-at-midnight
+// sensors a month must be built from one closing reading per local day.
+function costCalendar(timeZone) {
+	const fmt = new Intl.DateTimeFormat("sv-SE", {
+		timeZone, year: "numeric", month: "2-digit", day: "2-digit",
+		hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+	});
+	const dayFormat = new Intl.DateTimeFormat("sv-SE", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" });
+	const day = ms => dayFormat.format(ms);
+	// Resolve a calendar date in HA's zone, independently of the browser and DST.
+	function midnight(date) {
+		const target = Date.parse(date + "T00:00:00Z");
+		let ms = target;
+		for (let i = 0; i < 2; i++) {
+			const p = Object.fromEntries(fmt.formatToParts(ms).map(part => [part.type, Number(part.value)]));
+			ms += target - Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
+		}
+		return ms;
+	}
+	return { day, midnight };
+}
+
+function costSeries(rows, period, calendar, start, end, now, live) {
+	const { day, midnight } = calendar;
+	const today = day(now);
+	const readings = new Map();
+	for (const row of rows) {
+		if (row.start < start || row.start > end || row.start > now || !Number.isFinite(row.state)) continue;
+		readings.set(day(row.start), row.state);
+	}
+	// Replace today's partial hourly archive, never add a live reading twice.
+	if (start <= now && now <= end && Number.isFinite(live)) readings.set(today, live);
+
+	const buckets = new Map();
+	const missing = new Set();
+	// Iterate date labels in UTC, not 24-hour increments in the local zone.
+	const cursor = new Date(day(start) + "T00:00:00Z");
+	const last = day(Math.min(end, now));
+	while (cursor.toISOString().slice(0, 10) <= last) {
+		const date = cursor.toISOString().slice(0, 10);
+		const month = date.slice(0, 7);
+		const key = period === "month" ? month : date;
+		if (!readings.has(date)) {
+			missing.add(month);
+		} else {
+			const amount = Math.round(readings.get(date) * 10000);
+			buckets.set(key, (buckets.get(key) || 0) + amount);
+		}
+		cursor.setUTCDate(cursor.getUTCDate() + 1);
+	}
+	const statistics = Array.from(buckets, ([key, amount]) => {
+		const date = period === "month" ? key + "-01" : key;
+		const next = new Date(date + "T00:00:00Z");
+		if (period === "month") next.setUTCMonth(next.getUTCMonth() + 1);
+		else next.setUTCDate(next.getUTCDate() + 1);
+		return {
+			start: Math.max(start, midnight(date)),
+			end: Math.min(end + 1, midnight(next.toISOString().slice(0, 10))),
+			change: amount / 10000,
+		};
+	});
+	return { statistics, missing };
+}
 
 class PoolControllerCard extends HTMLElement {
 	setConfig(config) {
@@ -3162,155 +3240,177 @@ class PoolControllerCard extends HTMLElement {
 		});
 	}
 
+	_stopCostHistory() {
+		this._costGeneration = null;
+		this._costUnsubscribe?.();
+		this._costUnsubscribe = null;
+		this._refreshCostLive = null;
+		this._costRequest = null;
+	}
+
+	disconnectedCallback() {
+		this._stopCostHistory();
+		this.shadowRoot?.querySelector("[data-cost-graph]")?.removeAttribute("data-rendered-key");
+	}
+
 	async _attachCostGraph() {
 		const host = this.shadowRoot?.querySelector("[data-cost-graph]");
-		if (!host) return;
-		const view = host.getAttribute("data-view") || "day";
-		const costEntity = host.getAttribute("data-cost-entity") || "";
-		const netEntity = host.getAttribute("data-net-entity") || "";
-		if (!costEntity && !netEntity) return;
-		const key = `${view}|${costEntity}|${netEntity}`;
-		try {
-			this._costDebugState = {
-				view,
-				cost: costEntity,
-				net: netEntity,
-				key,
-				phase: "start",
-				renderedKey: host.getAttribute("data-rendered-key") || "",
-				lastPickerEvent: this._costLastPickerEvent,
-				lastPickerAt: this._costLastPickerAt,
-				lastGraphRefresh: this._costLastGraphRefresh,
-			};
-			this._updateCostDebugPanel(view, { cost: costEntity, net: netEntity });
-		} catch (_e) {}
-		if (host.getAttribute("data-rendered-key") === key) {
-			const existingCard = host.querySelector(":scope > *");
-			if (existingCard) {
-				try { existingCard.hass = this._hass; } catch (_e) {}
-			}
-			const pickerHost = this.shadowRoot?.querySelector("[data-cost-picker]");
-			const existingPicker = pickerHost?.querySelector(":scope > *");
-			if (existingPicker) {
-				try { existingPicker.hass = this._hass; } catch (_e) {}
-			}
+		if (!host) {
+			this._stopCostHistory();
 			return;
 		}
-		host.setAttribute("data-rendered-key", key);
-		host.innerHTML = "";
-
-		let helpers;
-		try {
-			helpers = await window.loadCardHelpers();
-			try {
-				this._costDebugState = { ...this._costDebugState, helpersOk: true, phase: "helpers" };
-				this._updateCostDebugPanel(view, { cost: costEntity, net: netEntity });
-			} catch (_e) {}
-		} catch (_e) {
-			try {
-				this._costDebugState = { ...this._costDebugState, helpersOk: false, phase: "helpers_failed", lastError: "loadCardHelpers" };
-				this._updateCostDebugPanel(view, { cost: costEntity, net: netEntity });
-			} catch (_e2) {}
+		const { view, costEntity: cost, netEntity: net } = host.dataset;
+		if (!cost && !net) return;
+		const key = [view, cost, net].join("|");
+		const pickerHost = this.shadowRoot.querySelector("[data-cost-picker]");
+		if (host.dataset.renderedKey === key) {
+			if (pickerHost?.firstElementChild) pickerHost.firstElementChild.hass = this._hass;
+			if (this._refreshCostLive) this._refreshCostLive();
+			else if (host.firstElementChild) host.firstElementChild.hass = this._hass;
 			return;
 		}
+		this._stopCostHistory();
+		host.dataset.renderedKey = key;
+		host.replaceChildren();
 		const lang = _langFromHass(this._hass);
 		const entities = [];
-		if (netEntity) entities.push({ entity: netEntity, name: _t(lang, "ui.cost_variant_net") });
-		if (costEntity) entities.push({ entity: costEntity, name: _t(lang, "ui.cost_variant_gross") });
-
-		let cardConfig;
-		if (view === "dynamic") {
-			const pickerHost = this.shadowRoot?.querySelector("[data-cost-picker]");
-			if (pickerHost && pickerHost.getAttribute("data-rendered-key") !== key) {
-				pickerHost.setAttribute("data-rendered-key", key);
-				pickerHost.innerHTML = "";
-				try {
-					const picker = await helpers.createCardElement({
-						type: "energy-date-selection",
-						collection_key: "energy_date_selection",
-					});
-					picker.hass = this._hass;
-					try {
-						this._costDebugState = { ...this._costDebugState, pickerCreated: true, phase: "picker" };
-						this._updateCostDebugPanel(view, { cost: costEntity, net: netEntity });
-					} catch (_e) {}
-					const refreshGraph = (ev) => {
-						try {
-							this._costLastPickerEvent = ev?.type || "picker-change";
-							this._costLastPickerAt = new Date().toISOString();
-							this._costDebugState = { ...this._costDebugState, lastPickerEvent: this._costLastPickerEvent, lastPickerAt: this._costLastPickerAt };
-							this._updateCostDebugPanel(view, { cost: costEntity, net: netEntity });
-						} catch (_e) {}
-						try {
-							const graphHost = this.shadowRoot?.querySelector("[data-cost-graph]");
-							if (graphHost) graphHost.removeAttribute("data-rendered-key");
-						} catch (_e) {}
-						setTimeout(() => this._attachCostGraph(), 0);
-					};
-					picker.addEventListener("value-changed", refreshGraph);
-					picker.addEventListener("energy-date-selection-changed", refreshGraph);
-					picker.addEventListener("change", refreshGraph);
-					pickerHost.appendChild(picker);
-				} catch (_e) {
-					try {
-						this._costDebugState = { ...this._costDebugState, pickerCreated: false, phase: "picker_failed", lastError: "create picker" };
-						this._updateCostDebugPanel(view, { cost: costEntity, net: netEntity });
-					} catch (_e2) {}
-				}
+		if (net) entities.push({ entity: net, name: _t(lang, "ui.cost_variant_net") });
+		if (cost) entities.push({ entity: cost, name: _t(lang, "ui.cost_variant_gross") });
+		const generation = this._costGeneration = {};
+		const current = () => host.isConnected && host.dataset.renderedKey === key && generation === this._costGeneration;
+		const debug = fields => {
+			this._costDebugState = { ...this._costDebugState, key, view, cost, net, ...fields };
+			this._updateCostDebugPanel(view, { cost, net });
+		};
+		const fail = error => {
+			if (!current()) return;
+			this._stopCostHistory();
+			debug({ phase: "graph_failed", lastError: String(error) });
+			host.textContent = _t(lang, "ui.cost_error");
+			host.removeAttribute("data-rendered-key");
+		};
+		try {
+			const helpers = await window.loadCardHelpers();
+			if (!current()) return;
+			debug({ helpersOk: true, phase: "helpers" });
+			if (view === "day") {
+				const card = await helpers.createCardElement({ type: "history-graph", hours_to_show: 24, entities });
+				if (!current()) return;
+				card.hass = this._hass;
+				host.replaceChildren(card);
+				debug({ phase: "graph", graphCreated: true });
+				return;
 			}
 
-			cardConfig = {
-				type: "statistics-graph",
-				chart_type: "bar",
-				collection_key: "energy_date_selection",
-				energy_date_selection: true,
-				stat_types: ["state"],
-				entities,
-			};
-		} else if (view === "day") {
-			cardConfig = {
-				type: "history-graph",
-				hours_to_show: 24,
-				entities,
-			};
-		} else {
-			const statPeriod = view === "year" ? "month" : "day";
-			const daysToShow = view === "week" ? 7 : view === "month" ? 30 : 365;
-			cardConfig = {
-				type: "statistics-graph",
-				chart_type: "bar",
-				days_to_show: daysToShow,
-				stat_period: statPeriod,
-				period: statPeriod,
-				stat_types: ["state"],
-				entities,
-			};
-		}
+			// Loading HA's graph card also registers its native statistics-chart.
+			await helpers.createCardElement({ type: "statistics-graph", entities });
+			await customElements.whenDefined("hui-statistics-graph-card");
+			// Some HA builds split the chart into the editor's lazy chunk.
+			if (!customElements.get("statistics-chart")) {
+				await customElements.get("hui-statistics-graph-card").getConfigElement();
+			}
+			if (!customElements.get("statistics-chart")) throw new Error("Missing statistics-chart");
+			if (!current()) return;
+			const chart = document.createElement("statistics-chart");
+			const note = document.createElement("small");
+			const card = document.createElement("ha-card");
+			card.style.padding = "16px";
+			card.append(chart, note);
+			host.append(card);
+			const calendar = costCalendar(this._hass.config.time_zone);
+			const ids = entities.map(item => item.entity);
+			const names = Object.fromEntries(entities.map(item => [item.entity, item.name]));
+			Object.assign(chart, { hass: this._hass, names, chartType: "bar", metadata: {},
+				unit: this._hass.states[ids[0]]?.attributes?.unit_of_measurement || "€", isLoadingData: true });
 
-		try {
-			const cardElement = await helpers.createCardElement(cardConfig);
-			cardElement.hass = this._hass;
-			host.appendChild(cardElement);
-			try {
-				this._costLastGraphRefresh = new Date().toISOString();
-				this._costDebugState = {
-					view,
-					cost: costEntity,
-					net: netEntity,
-					key,
-					phase: "graph",
-					graphCreated: true,
-					lastPickerEvent: this._costLastPickerEvent,
-					lastPickerAt: this._costLastPickerAt,
-					lastGraphRefresh: this._costLastGraphRefresh,
+			let refreshRange;
+			const load = async ({ start, end }) => {
+				if (!current()) return;
+				const request = this._costRequest = {};
+				this._refreshCostLive = null;
+				try {
+					const from = +start;
+					const to = +(end || new Date());
+					const daySpan = (Date.parse(calendar.day(to)) - Date.parse(calendar.day(from))) / 86400000;
+					const period = daySpan >= 35 ? "month" : daySpan < 3 ? "hour" : "day";
+					chart.isLoadingData = true;
+					note.textContent = "";
+					const rows = await this._hass.callWS({
+						type: "recorder/statistics_during_period", statistic_ids: ids, types: ["state"],
+						start_time: start.toISOString(), end_time: new Date(to).toISOString(),
+						period: period === "hour" ? "hour" : "day",
+					});
+					if (!current() || request !== this._costRequest) return;
+					const draw = () => {
+						const now = Date.now();
+						const statisticsData = {};
+						const gaps = new Set();
+						for (const id of ids) {
+							if (period === "hour") {
+								statisticsData[id] = rows[id] || [];
+								continue;
+							}
+							const live = parseFloat(this._hass.states[id]?.state);
+							const result = costSeries(rows[id] || [], period, calendar, from, to, now, live);
+							statisticsData[id] = result.statistics;
+							for (const month of result.missing) gaps.add(month);
+						}
+						// Supply calculated interval costs as "change" so the chart
+						// doesn't append the raw live daily state as an extra bar.
+						Object.assign(chart, { hass: this._hass, period, startTime: start, endTime: new Date(to),
+							statTypes: period === "hour" ? ["state"] : ["change"],
+							statisticsData, isLoadingData: false });
+						note.textContent = gaps.size ? _t(lang, "ui.cost_gaps", { months: [...gaps].sort().join(", ") }) : "";
+					};
+					draw();
+					const loadedDay = calendar.day(Date.now());
+					this._refreshCostLive = () => {
+						const now = Date.now();
+						if (calendar.day(now) !== loadedDay) {
+							if (refreshRange) refreshRange();
+							else load({ start, end });
+						}
+						else if (period !== "hour" && from <= now && now <= to) draw();
+					};
+					debug({ phase: "graph", graphCreated: true, lastGraphRefresh: new Date().toISOString() });
+				} catch (error) {
+					if (request === this._costRequest) fail(error);
+				}
+			};
+			if (view !== "dynamic") {
+				refreshRange = () => {
+					const first = new Date(calendar.day(Date.now()) + "T00:00:00Z");
+					const days = view === "week" ? 7 : 30;
+					if (view === "year") first.setUTCMonth(first.getUTCMonth() - 11, 1);
+					else first.setUTCDate(first.getUTCDate() - days + 1);
+					const start = new Date(calendar.midnight(first.toISOString().slice(0, 10)));
+					if (view === "year") first.setUTCMonth(first.getUTCMonth() + 12);
+					else first.setUTCDate(first.getUTCDate() + days);
+					const end = new Date(calendar.midnight(first.toISOString().slice(0, 10)) - 1);
+					load({ start, end });
 				};
-				this._updateCostDebugPanel(view, { cost: costEntity, net: netEntity });
-			} catch (_e) {}
-		} catch (_e) {
-			try {
-				this._costDebugState = { ...this._costDebugState, graphCreated: false, phase: "graph_failed", lastError: "create graph" };
-				this._updateCostDebugPanel(view, { cost: costEntity, net: netEntity });
-			} catch (_e2) {}
+				refreshRange();
+				const timer = setInterval(refreshRange, 3600000);
+				this._costUnsubscribe = () => clearInterval(timer);
+				return;
+			}
+			// Subscribe to the same collection as the native picker. It publishes
+			// both date changes and hourly refreshes, including local midnight.
+			const collectionKey = "energy_date_selection";
+			const picker = await helpers.createCardElement({ type: "energy-date-selection", collection_key: collectionKey });
+			if (!current()) return;
+			picker.hass = this._hass;
+			pickerHost.replaceChildren(picker);
+			await customElements.whenDefined("hui-energy-date-selection-card");
+			await picker.updateComplete;
+			await picker.shadowRoot?.querySelector("hui-energy-period-selector")?.updateComplete;
+			if (!current()) return;
+			const collection = this._hass.connection["_" + collectionKey];
+			if (!collection?.subscribe) throw new Error("Missing energy date collection");
+			this._costUnsubscribe = collection.subscribe(load);
+			debug({ pickerCreated: true });
+		} catch (error) {
+			fail(error);
 		}
 	}
 
@@ -4464,24 +4564,8 @@ class PoolControllerCard extends HTMLElement {
 		const c = this._config || {};
 		const dailyCost = c.cost_entity_daily || d.energy_cost_daily_entity || null;
 		const dailyNet = c.cost_net_entity_daily || d.energy_cost_net_daily_entity || null;
-		const monthlyCost = c.cost_entity_monthly || d.energy_cost_monthly_entity || null;
-		const monthlyNet = c.cost_net_entity_monthly || d.energy_cost_net_monthly_entity || null;
-		const yearlyCost = c.cost_entity_yearly || d.energy_cost_yearly_entity || null;
-		const yearlyNet = c.cost_net_entity_yearly || d.energy_cost_net_yearly_entity || null;
-
-		if (view === "dynamic") {
-			return { cost: dailyCost, net: dailyNet };
-		}
-		if (view === "year") {
-			return { cost: monthlyCost || dailyCost || yearlyCost, net: monthlyNet || dailyNet || yearlyNet };
-		}
-		if (view === "month") {
-			return { cost: dailyCost || monthlyCost, net: dailyNet || monthlyNet };
-		}
-		if (view === "week") {
-			return { cost: dailyCost || monthlyCost, net: dailyNet || monthlyNet };
-		}
-		return { cost: dailyCost || monthlyCost, net: dailyNet || monthlyNet };
+		// Historical bars must never use legacy monthly totals with carry-over.
+		return { cost: dailyCost, net: dailyNet };
 	}
 
 	_updateDialPreviewFromPointer(ev) {

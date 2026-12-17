@@ -9,7 +9,7 @@ Lovelace Custom Card for the Home Assistant integration `pool_controller`.
 ## Prerequisites
 
 - Home Assistant with the backend integration `pool_controller` installed
-- For `content: cost` and `content: pv`: `custom:apexcharts-card` must be available
+- For `content: pv`: `custom:apexcharts-card` must be available
 
 ## Screenshots
 
@@ -32,6 +32,7 @@ Lovelace Custom Card for the Home Assistant integration `pool_controller`.
 ![Maintenance card example](maintenance_card_example.png)
 
 #### Costs (`content: cost`)
+The dynamic calendar and year view sum daily closing readings from Home Assistant Recorder for each month. The current day uses the live daily sensor. Missing days are flagged and omitted, without changing historical statistics. The fixed year view covers the last twelve calendar months including the current month.
 ![Cost card example](cost_card_example.png)
 
 #### PV & Power Saving (`content: pv`)
@@ -131,7 +132,7 @@ All remaining entity mappings are derived automatically from the registry.
 - After an update: hard-reload the browser (`Ctrl+F5`) and clear cache if needed
 - Check browser console for the loaded version:
   - `[pool_controller_dashboard_frontend] loaded vX.Y.Z`
-- If `cost`/`pv` stays empty: verify `custom:apexcharts-card` is installed
+- If `pv` stays empty: verify `custom:apexcharts-card` is installed
 
 ## Development & Contributing
 
